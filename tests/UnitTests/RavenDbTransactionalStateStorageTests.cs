@@ -128,6 +128,29 @@ public class RavenDbTransactionalStateStorageTests
         };
     }
 
+    // Orleans can prepare a version after a later one is already stored.
+    [Fact]
+    public async Task PrepareBelowAStoredVersion_KeepsThePendingStatesInOrder()
+    {
+        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var etag = await storage.Store(null, new TransactionalStateMetaData(), [Pending(1), Pending(3)], commitUpTo: null, abortAfter: null);
+
+        etag = await storage.Store(etag, new TransactionalStateMetaData(), [Pending(2)], commitUpTo: null, abortAfter: null);
+        var prepared = await storage.Load();
+        await storage.Store(etag, new TransactionalStateMetaData(), null, commitUpTo: 2, abortAfter: null);
+        var committed = await storage.Load();
+
+        Assert.Equal([1, 2, 3], prepared.PendingStates.Select(x => x.SequenceId));
+        Assert.Equal(2, committed.CommittedSequenceId);
+        Assert.Equal(2, committed.CommittedState.State);
+        Assert.Equal(3, committed.PendingStates.Single().SequenceId);
+
+        static PendingTransactionState<TestState> Pending(int sequenceId) => new()
+        {
+            SequenceId = sequenceId, TransactionId = $"t{sequenceId}", TimeStamp = DateTime.UtcNow, State = new TestState { State = sequenceId }
+        };
+    }
+
     // Another silo has its own document store, which doesn't know the index of the last committed store. The server delays
     // a read that carries an index until it has applied it, so that index must cover the committed store.
     [Fact]

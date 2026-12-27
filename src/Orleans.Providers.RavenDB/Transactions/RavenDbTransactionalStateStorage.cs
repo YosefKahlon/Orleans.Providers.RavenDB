@@ -4,7 +4,6 @@ using Newtonsoft.Json.Linq;
 using Orleans.Providers.RavenDb.Configuration;
 using Orleans.Runtime;
 using Orleans.Storage;
-using Orleans.Transactions;
 using Orleans.Transactions.Abstractions;
 using Raven.Client;
 using Raven.Client.Documents;
@@ -89,7 +88,7 @@ namespace Orleans.Providers.RavenDb.Transactions
                     document.CommittedState?.ToObject<TState>(_orleansJson) ?? new TState(),
                     document.CommittedSequenceId,
                     document.Metadata.ToObject<TransactionalStateMetaData>(_orleansJson)!,
-                    document.PendingStates.ConvertAll(ToPendingTransactionState));
+                    document.PendingStates.ConvertAll(state => state.ToObject<PendingTransactionState<TState>>(_orleansJson)!));
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -182,18 +181,17 @@ namespace Orleans.Providers.RavenDb.Transactions
             var pending = document.PendingStates;
 
             if (abortAfter.HasValue)
-            {
-                while (pending.Count > 0 && pending[^1].SequenceId > abortAfter.Value)
-                    pending.RemoveAt(pending.Count - 1);
-            }
+                pending.RemoveAll(x => GetSequenceId(x) > abortAfter.Value);
 
             if (statesToPrepare != null)
             {
                 foreach (var state in statesToPrepare)
                 {
-                    var index = FindIndex(pending, state.SequenceId, out var found);
-                    var entry = ToPendingState(state, orleansJson);
-                    if (found)
+                    var entry = JObject.FromObject(state, orleansJson);
+                    var index = pending.FindIndex(x => GetSequenceId(x) >= state.SequenceId);
+                    if (index == -1)
+                        pending.Add(entry);
+                    else if (GetSequenceId(pending[index]) == state.SequenceId)
                         pending[index] = entry;
                     else
                         pending.Insert(index, entry);
@@ -204,60 +202,17 @@ namespace Orleans.Providers.RavenDb.Transactions
 
             if (commitUpTo.HasValue && commitUpTo.Value > document.CommittedSequenceId)
             {
-                var index = FindIndex(pending, commitUpTo.Value, out var found);
-                if (!found)
-                    throw new InvalidOperationException(
+                var committed = pending.Find(x => GetSequenceId(x) == commitUpTo.Value)
+                    ?? throw new InvalidOperationException(
                         $"Cannot commit up to sequence ID {commitUpTo.Value}: no prepared state has that sequence ID.");
 
-                document.CommittedState = pending[index].State;
+                document.CommittedState = committed[nameof(PendingTransactionState<TState>.State)];
                 document.CommittedSequenceId = commitUpTo.Value;
-                pending.RemoveRange(0, index + 1);
+                pending.RemoveAll(x => GetSequenceId(x) <= commitUpTo.Value);
             }
         }
 
-        private static TransactionalStateDocument.PendingState ToPendingState(
-            PendingTransactionState<TState> state,
-            JsonSerializer orleansJson) => new()
-            {
-                SequenceId = state.SequenceId,
-                TransactionId = state.TransactionId,
-                TimeStamp = state.TimeStamp,
-                TransactionManager = JObject.FromObject(state.TransactionManager, orleansJson),
-                State = JToken.FromObject(state.State, orleansJson)
-            };
-
-        private PendingTransactionState<TState> ToPendingTransactionState(TransactionalStateDocument.PendingState state) => new()
-        {
-            SequenceId = state.SequenceId,
-            TransactionId = state.TransactionId,
-            TimeStamp = state.TimeStamp,
-            TransactionManager = state.TransactionManager.ToObject<ParticipantId>(_orleansJson),
-            State = state.State.ToObject<TState>(_orleansJson)!
-        };
-
-        // Pending states are kept in ascending sequence ID order. Returns the index of the given sequence ID, or the
-        // index where it would be inserted.
-        private static int FindIndex(List<TransactionalStateDocument.PendingState> pending, long sequenceId, out bool found)
-        {
-            int low = 0, high = pending.Count - 1;
-            while (low <= high)
-            {
-                var middle = low + (high - low) / 2;
-                var current = pending[middle].SequenceId;
-                if (current == sequenceId)
-                {
-                    found = true;
-                    return middle;
-                }
-
-                if (current < sequenceId)
-                    low = middle + 1;
-                else
-                    high = middle - 1;
-            }
-
-            found = false;
-            return low;
-        }
+        private static long GetSequenceId(JObject pendingState) =>
+            pendingState.Value<long>(nameof(PendingTransactionState<TState>.SequenceId));
     }
 }

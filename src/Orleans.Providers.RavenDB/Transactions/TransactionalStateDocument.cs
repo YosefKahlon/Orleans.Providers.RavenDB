@@ -7,9 +7,8 @@ namespace Orleans.Providers.RavenDb.Transactions
     /// single atomic save and the document's change vector is the state's ETag.
     /// </summary>
     /// <remarks>
-    /// The states, the metadata and each pending state's transaction manager are kept as JSON written with Orleans' JSON
-    /// settings, so Orleans types inside them (grain IDs, grain references) round-trip whatever serialization conventions
-    /// the document store uses.
+    /// The states and the metadata are kept as JSON written with Orleans' JSON settings, so Orleans types inside them (grain
+    /// IDs, grain references) round-trip whatever serialization conventions the document store uses.
     /// </remarks>
     internal sealed class TransactionalStateDocument
     {
@@ -29,44 +28,13 @@ namespace Orleans.Providers.RavenDb.Transactions
         public JToken? CommittedState { get; set; }
 
         /// <summary>
-        /// The prepared states that are not committed yet, in ascending sequence ID order.
+        /// The prepared states that are not committed yet (Orleans' <c>PendingTransactionState</c>), in ascending sequence ID order.
         /// </summary>
-        public List<PendingState> PendingStates { get; set; } = [];
+        public List<JObject> PendingStates { get; set; } = [];
 
         /// <summary>
         /// Orleans' transaction metadata, as Orleans' JSON.
         /// </summary>
         public JObject Metadata { get; set; } = null!;
-
-        /// <summary>
-        /// A prepared state that is not committed yet.
-        /// </summary>
-        public sealed class PendingState
-        {
-            /// <summary>
-            /// The state's sequence ID: a later version of the state has a higher one.
-            /// </summary>
-            public long SequenceId { get; set; }
-
-            /// <summary>
-            /// The ID of the transaction that prepared the state.
-            /// </summary>
-            public string TransactionId { get; set; } = null!;
-
-            /// <summary>
-            /// The transaction's timestamp.
-            /// </summary>
-            public DateTime TimeStamp { get; set; }
-
-            /// <summary>
-            /// The transaction manager's participant ID, as Orleans' JSON.
-            /// </summary>
-            public JObject TransactionManager { get; set; } = null!;
-
-            /// <summary>
-            /// The prepared state, as Orleans' JSON.
-            /// </summary>
-            public JToken State { get; set; } = null!;
-        }
     }
 }
