@@ -88,7 +88,7 @@ namespace Orleans.Providers.RavenDb.GrainDirectory
                 address.GrainId,
                 cancellationToken);
 
-            return result.Successful ? address : result.Value?.ToGrainAddress(address.GrainId);
+            return result.Value?.ToGrainAddress(address.GrainId);
         }
 
         /// <inheritdoc />
