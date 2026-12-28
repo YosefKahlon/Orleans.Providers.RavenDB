@@ -75,7 +75,7 @@ public class RavenDbTransactionsClusterTests : IClassFixture<RavenDbTransactions
     }
 
     [Fact]
-    public async Task CommittedBalance_IsStoredInOneDocumentPerGrainState()
+    public async Task CommittedBalance_IsStoredInItsVersionDocument()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         // RavenDB would replace a document ID that ends with '|'.
@@ -85,21 +85,25 @@ public class RavenDbTransactionsClusterTests : IClassFixture<RavenDbTransactions
         var grainId = Account(account).GetGrainId();
         var documentId = $"TransactionalStates/{_fixture.HostedCluster.Options.ServiceId}/{grainId}/{BankAccountGrain.StateName}";
 
-        // Orleans may confirm the commit in a later store, so wait until the document holds the committed balance.
+        // Orleans may confirm the commit in a later store, so wait until the main document has a commit point.
         var deadline = DateTime.UtcNow + CommitTimeout;
         while (true)
         {
             using var session = _fixture.DocumentStore.OpenAsyncSession();
             var document = await session.LoadAsync<StoredAccountDocument>(documentId, cancellationToken);
-            if (document?.CommittedState?["Value"]?.Value<int>() == 100)
+            if (document?.CommittedSequenceId > 0)
             {
+                var version = await session.LoadAsync<StoredVersionDocument>(
+                    document.Versions[document.CommittedSequenceId], cancellationToken);
+
                 // Plain JSON: a type name only where the declared type isn't enough, so none here.
-                Assert.Equal("""{"Value":100}""", document.CommittedState.ToString(Newtonsoft.Json.Formatting.None));
+                Assert.Equal("""{"Value":100}""", version.Value["State"]?.ToString(Newtonsoft.Json.Formatting.None));
                 Assert.Equal("TransactionalStates", session.Advanced.GetMetadataFor(document)[Constants.Documents.Metadata.Collection]);
+                Assert.Equal("TransactionalStateVersions", session.Advanced.GetMetadataFor(version)[Constants.Documents.Metadata.Collection]);
                 return;
             }
 
-            Assert.True(DateTime.UtcNow < deadline, $"Document {documentId} did not hold the committed balance within {CommitTimeout}.");
+            Assert.True(DateTime.UtcNow < deadline, $"Document {documentId} had no commit point within {CommitTimeout}.");
             await Task.Delay(100, cancellationToken);
         }
     }
@@ -118,9 +122,16 @@ public class RavenDbTransactionsClusterTests : IClassFixture<RavenDbTransactions
     private Task Transfer(string from, string to, int amount) =>
         _fixture.HostedCluster.GrainFactory.GetGrain<IMoneyTransferGrain>(0).Transfer(from, to, amount);
 
-    // Only the fields this test reads; the rest of the stored document is ignored.
+    // Only the fields this test reads; the rest of the stored documents is ignored.
     private sealed class StoredAccountDocument
     {
-        public JObject? CommittedState { get; set; }
+        public long CommittedSequenceId { get; set; }
+
+        public Dictionary<long, string> Versions { get; set; } = [];
+    }
+
+    private sealed class StoredVersionDocument
+    {
+        public JObject Value { get; set; } = null!;
     }
 }

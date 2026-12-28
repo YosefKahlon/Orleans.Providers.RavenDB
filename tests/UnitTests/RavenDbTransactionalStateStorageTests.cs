@@ -76,7 +76,7 @@ public class RavenDbTransactionalStateStorageTests
         // Orleans' parts are stored as JSON objects, not as strings, so they stay readable in the database.
         using var http = new HttpClient();
         var json = await http.GetStringAsync(
-            $"{RavenDbFixture.ServerUrl}databases/{_fixture.TestDatabaseName}/docs?id={Uri.EscapeDataString(documentId)}",
+            $"{RavenDbFixture.ServerUrl}databases/{_fixture.TestDatabaseName}/docs?id={Uri.EscapeDataString(documentId)}&id={Uri.EscapeDataString($"1-1${documentId}")}",
             TestContext.Current.CancellationToken);
         Assert.Contains("\"Metadata\":{", json);
         Assert.Contains("\"TransactionManager\":{", json);
@@ -133,9 +133,9 @@ public class RavenDbTransactionalStateStorageTests
     public async Task PrepareBelowAStoredVersion_KeepsThePendingStatesInOrder()
     {
         var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
-        var etag = await storage.Store(null, new TransactionalStateMetaData(), [Pending(1), Pending(3)], commitUpTo: null, abortAfter: null);
+        var etag = await storage.Store(null, new TransactionalStateMetaData(), [Prepared(1), Prepared(3)], commitUpTo: null, abortAfter: null);
 
-        etag = await storage.Store(etag, new TransactionalStateMetaData(), [Pending(2)], commitUpTo: null, abortAfter: null);
+        etag = await storage.Store(etag, new TransactionalStateMetaData(), [Prepared(2)], commitUpTo: null, abortAfter: null);
         var prepared = await storage.Load();
         await storage.Store(etag, new TransactionalStateMetaData(), null, commitUpTo: 2, abortAfter: null);
         var committed = await storage.Load();
@@ -144,11 +144,128 @@ public class RavenDbTransactionalStateStorageTests
         Assert.Equal(2, committed.CommittedSequenceId);
         Assert.Equal(2, committed.CommittedState.State);
         Assert.Equal(3, committed.PendingStates.Single().SequenceId);
+    }
 
-        static PendingTransactionState<TestState> Pending(int sequenceId) => new()
+    [Fact]
+    public async Task Store_DeletesOldAbortedAndReplacedVersions()
+    {
+        var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var metadata = new TransactionalStateMetaData();
+        var etag = await storage.Store(null, metadata, [Prepared(1), Prepared(2), Prepared(3), Prepared(4)], commitUpTo: null, abortAfter: null);
+
+        await storage.Store(etag, metadata, [Prepared(3)], commitUpTo: 2, abortAfter: 3);
+
+        using var session = _fixture.DocumentStore.OpenAsyncSession(_fixture.TestDatabaseName);
+        Assert.False(await session.Advanced.ExistsAsync($"1-1${documentId}", TestContext.Current.CancellationToken));
+        Assert.True(await session.Advanced.ExistsAsync($"2-1${documentId}", TestContext.Current.CancellationToken));
+        Assert.False(await session.Advanced.ExistsAsync($"3-1${documentId}", TestContext.Current.CancellationToken));
+        Assert.True(await session.Advanced.ExistsAsync($"3-2${documentId}", TestContext.Current.CancellationToken));
+        Assert.False(await session.Advanced.ExistsAsync($"4-1${documentId}", TestContext.Current.CancellationToken));
+    }
+
+    // Orleans reuses the sequence ID of an aborted version, in the same store or in a later one.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AbortedSequenceId_CanBePreparedAgain(bool inTheSameStore)
+    {
+        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var metadata = new TransactionalStateMetaData();
+        var etag = await storage.Store(null, metadata, [Prepared(1), Prepared(2, state: 20)], commitUpTo: 1, abortAfter: null);
+
+        if (inTheSameStore == false)
+            etag = await storage.Store(etag, metadata, null, commitUpTo: null, abortAfter: 1);
+        etag = await storage.Store(
+            etag, metadata, [Prepared(2, state: 30)], commitUpTo: null, abortAfter: inTheSameStore ? 1 : null);
+        var prepared = await storage.Load();
+        await storage.Store(etag, metadata, null, commitUpTo: 2, abortAfter: null);
+        var committed = await storage.Load();
+
+        Assert.Equal(1, prepared.CommittedState.State);
+        Assert.Equal(30, prepared.PendingStates.Single().State.State);
+        Assert.Equal(30, committed.CommittedState.State);
+        Assert.Empty(committed.PendingStates);
+    }
+
+    [Fact]
+    public async Task AbortBelowTheCommitPoint_KeepsTheCommittedVersion()
+    {
+        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var metadata = new TransactionalStateMetaData();
+        var etag = await storage.Store(null, metadata, [Prepared(1), Prepared(2), Prepared(3)], commitUpTo: 2, abortAfter: null);
+
+        await storage.Store(etag, metadata, null, commitUpTo: null, abortAfter: 1);
+        var loaded = await storage.Load();
+
+        Assert.Equal(2, loaded.CommittedState.State);
+        Assert.Empty(loaded.PendingStates);
+    }
+
+    [Fact]
+    public async Task StoreThatOnlyReplacesAVersion_InvalidatesTheOldETag()
+    {
+        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var metadata = new TransactionalStateMetaData();
+        var oldETag = await storage.Store(null, metadata, [Prepared(1, state: 10)], commitUpTo: null, abortAfter: null);
+        await storage.Store(oldETag, metadata, [Prepared(1, state: 20)], commitUpTo: null, abortAfter: null);
+
+        await Assert.ThrowsAsync<InconsistentStateException>(
+            () => storage.Store(oldETag, metadata, [Prepared(1, state: 30)], commitUpTo: null, abortAfter: null));
+
+        Assert.Equal(20, (await storage.Load()).PendingStates.Single().State.State);
+    }
+
+    // Separate requests could see different stores, so the main document and its versions must come from one.
+    [Fact]
+    public async Task Load_ReadsTheMainDocumentAndItsVersionsInOneRequest()
+    {
+        var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        await storage.Store(null, new TransactionalStateMetaData(), [Prepared(1), Prepared(2), Prepared(3)], commitUpTo: 1, abortAfter: null);
+        var reads = 0;
+        using var otherStore = new DocumentStore { Urls = _fixture.DocumentStore.Urls };
+        otherStore.OnSucceedRequest += (_, args) =>
         {
-            SequenceId = sequenceId, TransactionId = $"t{sequenceId}", TimeStamp = DateTime.UtcNow, State = new TestState { State = sequenceId }
+            if (args.Url.Contains("/docs?", StringComparison.Ordinal))
+                reads++;
         };
+        otherStore.Initialize();
+        var otherStorage = new RavenDbTransactionalStateStorage<TestState>(
+            otherStore, _fixture.TestDatabaseName, documentId, GrainId.Create("test", "one-request"),
+            _useClusterWideTransactions, _fixture.OrleansJson, NullLogger.Instance);
+
+        var loaded = await otherStorage.Load();
+
+        Assert.Equal(1, loaded.CommittedState.State);
+        Assert.Equal([2, 3], loaded.PendingStates.Select(x => x.SequenceId));
+        Assert.Equal(1, reads);
+    }
+
+    [Fact]
+    public async Task CommitOfAVersionThatWasNotPrepared_Throws()
+    {
+        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+
+        var error = await Assert.ThrowsAsync<OrleansException>(
+            () => storage.Store(null, new TransactionalStateMetaData(), null, commitUpTo: 1, abortAfter: null));
+
+        Assert.Contains("Cannot commit up to sequence ID 1", error.InnerException?.Message);
+        Assert.Null((await storage.Load()).ETag);
+    }
+
+    [Fact]
+    public async Task LoadWithAMissingVersionDocument_Throws()
+    {
+        var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        await storage.Store(null, new TransactionalStateMetaData(), [Prepared(1)], commitUpTo: 1, abortAfter: null);
+        using (var session = _fixture.DocumentStore.OpenAsyncSession(_fixture.TestDatabaseName))
+        {
+            session.Delete($"1-1${documentId}");
+            await session.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        var error = await Assert.ThrowsAsync<OrleansException>(storage.Load);
+
+        Assert.Contains($"A version document of '{documentId}' is missing.", error.InnerException?.Message);
     }
 
     // Another silo has its own document store, which doesn't know the index of the last committed store. The server delays
@@ -284,6 +401,11 @@ public class RavenDbTransactionalStateStorageTests
 
         public override int GetHashCode() => HashCode.Combine(State, Payload);
     }
+
+    private static PendingTransactionState<TestState> Prepared(int sequenceId, int? state = null) => new()
+    {
+        SequenceId = sequenceId, TransactionId = $"t{sequenceId}", TimeStamp = DateTime.UtcNow, State = new TestState { State = state ?? sequenceId }
+    };
 
     // Every call gets its own document, so the runner's tests never see each other's state.
     private static Task<ITransactionalStateStorage<TestState>> CreateStorage(Fixture fixture, bool useClusterWideTransactions) =>

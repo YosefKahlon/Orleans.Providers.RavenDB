@@ -5,7 +5,6 @@ using Orleans.Providers.RavenDb.Configuration;
 using Orleans.Runtime;
 using Orleans.Storage;
 using Orleans.Transactions.Abstractions;
-using Raven.Client;
 using Raven.Client.Documents;
 using Raven.Client.Documents.Session;
 using Raven.Client.Exceptions;
@@ -13,14 +12,14 @@ using Raven.Client.Exceptions;
 namespace Orleans.Providers.RavenDb.Transactions
 {
     /// <summary>
-    /// Stores one grain's transactional state in a single RavenDB document: the committed state, the pending
-    /// (prepared) versions and Orleans' transaction metadata.
+    /// Stores one grain's transactional state in RavenDB: a main document with the commit point and Orleans' transaction
+    /// metadata, and one document for each version of the state (the committed one and the prepared ones).
     /// </summary>
     /// <typeparam name="TState">The transactional state type.</typeparam>
     public class RavenDbTransactionalStateStorage<TState> : ITransactionalStateStorage<TState>
         where TState : class, new()
     {
-        private const string MissingDocumentId = TransactionalStateDocument.CollectionName + "/never-exists";
+        private const string MissingDocumentId = "TransactionalStates/never-exists";
 
         private readonly IDocumentStore _documentStore;
         private readonly string _databaseName;
@@ -34,8 +33,8 @@ namespace Orleans.Providers.RavenDb.Transactions
         /// Initializes a new instance of the <see cref="RavenDbTransactionalStateStorage{TState}"/> class.
         /// </summary>
         /// <param name="documentStore">The document store.</param>
-        /// <param name="databaseName">The database that holds the document.</param>
-        /// <param name="documentId">The ID of the document that holds the state.</param>
+        /// <param name="databaseName">The database that holds the documents.</param>
+        /// <param name="documentId">The ID of the main document; the IDs of the version documents are based on it.</param>
         /// <param name="grainId">The grain that owns the state.</param>
         /// <param name="useClusterWideTransactions">
         /// Whether stores and loads use cluster-wide transactions; see
@@ -78,17 +77,30 @@ namespace Orleans.Providers.RavenDb.Transactions
                 if (_useClusterWideTransactions)
                     await EnsureNextReadIsCurrentAsync(session);
 
-                // The whole state is one document, so one read returns a consistent view of it.
-                var document = await session.LoadAsync<TransactionalStateDocument>(_documentId);
+                // One request reads the main document and the versions it lists.
+                var document = await session.LoadAsync<TransactionalState>(
+                    _documentId, include => include.IncludeDocuments(x => x.Versions.Values));
                 if (document == null)
                     return new TransactionalStorageLoadResponse<TState>();
 
-                return new TransactionalStorageLoadResponse<TState>(
-                    session.Advanced.GetChangeVectorFor(document),
-                    document.CommittedState?.ToObject<TState>(_orleansJson) ?? new TState(),
-                    document.CommittedSequenceId,
-                    document.Metadata.ToObject<TransactionalStateMetaData>(_orleansJson)!,
-                    document.PendingStates.ConvertAll(state => state.ToObject<PendingTransactionState<TState>>(_orleansJson)!));
+                var documents = await session.LoadAsync<TransactionalStateVersion>(document.Versions.Values);
+                if (documents.Values.Contains(null))
+                    throw new InvalidOperationException($"A version document of '{_documentId}' is missing.");
+
+                var versions = documents.Values
+                    .Select(version => version.Value.ToObject<PendingTransactionState<TState>>(_orleansJson)!)
+                    .OrderBy(version => version.SequenceId)
+                    .ToList();
+
+                var etag = session.Advanced.GetChangeVectorFor(document);
+                var metadata = document.Metadata.ToObject<TransactionalStateMetaData>(_orleansJson)!;
+                var committedId = document.CommittedSequenceId;
+                var committedState = committedId == 0
+                    ? new TState()
+                    : versions.First(version => version.SequenceId == committedId).State;
+                var pendingStates = versions.FindAll(version => version.SequenceId > committedId);
+
+                return new TransactionalStorageLoadResponse<TState>(etag, committedState, committedId, metadata, pendingStates);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -112,7 +124,7 @@ namespace Orleans.Providers.RavenDb.Transactions
 
                 // A cluster-wide session doesn't accept a change vector on store, so compare it here. A null ETag means
                 // the caller saw no document, so any existing document is a conflict, with or without an atomic guard.
-                var document = await session.LoadAsync<TransactionalStateDocument>(_documentId);
+                var document = await session.LoadAsync<TransactionalState>(_documentId);
                 var storedETag = document == null ? null : session.Advanced.GetChangeVectorFor(document);
                 if (storedETag != expectedETag)
                     throw new InconsistentStateException(
@@ -120,13 +132,11 @@ namespace Orleans.Providers.RavenDb.Transactions
 
                 if (document == null)
                 {
-                    document = new TransactionalStateDocument();
+                    document = new TransactionalState();
                     await session.StoreAsync(document, _documentId);
-                    session.Advanced.GetMetadataFor(document)[Constants.Documents.Metadata.Collection] =
-                        TransactionalStateDocument.CollectionName;
                 }
 
-                ApplyChanges(document, metadata, statesToPrepare, commitUpTo, abortAfter, _orleansJson);
+                await ApplyChangesAsync(session, document, metadata, statesToPrepare ?? [], commitUpTo, abortAfter);
 
                 await session.SaveChangesAsync();
                 return session.Advanced.GetChangeVectorFor(document);
@@ -144,8 +154,8 @@ namespace Orleans.Providers.RavenDb.Transactions
             }
         }
 
-        // Cluster-wide: the document's atomic guard makes a save fail if any node changed the document after the session
-        // loaded it. Single-node: Writes mode makes this node reject the save in that case.
+        // Cluster-wide: the main document's atomic guard makes a save fail if any node changed the document after the
+        // session loaded it. Single-node: Writes mode makes this node reject the save in that case.
         private IAsyncDocumentSession OpenSession() =>
             _documentStore.OpenAsyncSession(_useClusterWideTransactions
                 ? new SessionOptions { Database = _databaseName, TransactionMode = TransactionMode.ClusterWide }
@@ -168,51 +178,49 @@ namespace Orleans.Providers.RavenDb.Transactions
                 $"RavenDB transactional state {operation} failed for grain {_grainId}.", PlainException.From(exception));
         }
 
-        // Applies one store to the document, in Orleans' order: drop aborted versions, add or replace prepared versions,
-        // then move the commit point and drop the versions it covers.
-        private static void ApplyChanges(
-            TransactionalStateDocument document,
+        // Adds one store to the session, so that one save applies all of it: moves the commit point, deletes the versions
+        // below it and the aborted ones, and saves the prepared versions.
+        private async Task ApplyChangesAsync(
+            IAsyncDocumentSession session,
+            TransactionalState document,
             TransactionalStateMetaData metadata,
-            List<PendingTransactionState<TState>>? statesToPrepare,
+            List<PendingTransactionState<TState>> statesToPrepare,
             long? commitUpTo,
-            long? abortAfter,
-            JsonSerializer orleansJson)
+            long? abortAfter)
         {
-            var pending = document.PendingStates;
+            document.Metadata = JObject.FromObject(metadata, _orleansJson);
+            document.Revision++;
 
-            if (abortAfter.HasValue)
-                pending.RemoveAll(x => GetSequenceId(x) > abortAfter.Value);
+            var committedId = commitUpTo ?? document.CommittedSequenceId;
+            document.CommittedSequenceId = committedId;
 
-            if (statesToPrepare != null)
+            foreach (var (sequenceId, id) in document.Versions)
             {
-                foreach (var state in statesToPrepare)
+                var isOld = sequenceId < committedId;
+                var isAborted = sequenceId > committedId && sequenceId > abortAfter;
+                if (isOld || isAborted)
                 {
-                    var entry = JObject.FromObject(state, orleansJson);
-                    var index = pending.FindIndex(x => GetSequenceId(x) >= state.SequenceId);
-                    if (index == -1)
-                        pending.Add(entry);
-                    else if (GetSequenceId(pending[index]) == state.SequenceId)
-                        pending[index] = entry;
-                    else
-                        pending.Insert(index, entry);
+                    session.Delete(id);
+                    document.Versions.Remove(sequenceId);
                 }
             }
 
-            document.Metadata = JObject.FromObject(metadata, orleansJson);
-
-            if (commitUpTo.HasValue && commitUpTo.Value > document.CommittedSequenceId)
+            foreach (var state in statesToPrepare)
             {
-                var committed = pending.Find(x => GetSequenceId(x) == commitUpTo.Value)
-                    ?? throw new InvalidOperationException(
-                        $"Cannot commit up to sequence ID {commitUpTo.Value}: no prepared state has that sequence ID.");
+                if (document.Versions.TryGetValue(state.SequenceId, out var replacedId))
+                    session.Delete(replacedId);
 
-                document.CommittedState = committed[nameof(PendingTransactionState<TState>.State)];
-                document.CommittedSequenceId = commitUpTo.Value;
-                pending.RemoveAll(x => GetSequenceId(x) <= commitUpTo.Value);
+                // The revision makes the ID new, so a version document is never overwritten. The part after '$' keeps the
+                // versions on the main document's shard.
+                var id = $"{state.SequenceId}-{document.Revision}${_documentId}";
+                var version = new TransactionalStateVersion { Value = JObject.FromObject(state, _orleansJson) };
+                await session.StoreAsync(version, id);
+                document.Versions[state.SequenceId] = id;
             }
-        }
 
-        private static long GetSequenceId(JObject pendingState) =>
-            pendingState.Value<long>(nameof(PendingTransactionState<TState>.SequenceId));
+            if (commitUpTo != null && document.Versions.ContainsKey(committedId) == false)
+                throw new InvalidOperationException(
+                    $"Cannot commit up to sequence ID {committedId}: no prepared state has that sequence ID.");
+        }
     }
 }

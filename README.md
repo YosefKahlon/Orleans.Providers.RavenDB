@@ -153,19 +153,25 @@ clientBuilder.UseTransactions();
 `AddRavenDbTransactionalStateStorage("name", ...)` registers it under a name, for states declared with
 `[TransactionalState("state", "name")]`.
 
-Each grain's state is one document in the `TransactionalStates` collection, with the ID
-`TransactionalStates/{ServiceId}/{grain ID}/{state name}`: the committed state, the prepared states that are not
-committed yet, and Orleans' transaction metadata. Every store saves that document in one RavenDB transaction.
+Each grain's state has a main document in the `TransactionalStates` collection, with the ID
+`TransactionalStates/{ServiceId}/{grain ID}/{state name}`: which version is committed, the list of saved versions, and
+Orleans' transaction metadata. Each version of the state, committed or prepared, is a document in the
+`TransactionalStateVersions` collection, with the ID `{sequence ID}-{revision}${main document ID}`. Every store
+saves all its changes in one RavenDB transaction, and deletes the versions that are no longer needed.
 The states are written with Orleans' JSON converters, not the document store's conventions, so grain IDs and grain
 references inside a state are kept, whatever document store is used.
 Document IDs are case-insensitive and limited to 512 bytes: don't use grain keys, state names or service IDs that differ
-only by case (they would share one state), and keep them short.
+only by case (they would share one state), and keep them short. The limit includes the sequence ID and
+the revision, up to 40 characters.
+Don't edit these documents, and don't set an expiration on them: a grain can't load its state if one of its versions is
+missing. To reset a grain, delete its main document and all its versions together.
 
 **Cluster-wide transactions are the default** (unlike grain storage, where they are opt-in). On a database with more
 than one node, two nodes can each accept a conflicting write; when they replicate, one of the writes is lost, even
-after Orleans reported its transaction as committed. A cluster-wide transaction is accepted by the RavenDB cluster's
-consensus, so only one of the writes succeeds. A grain that loads its state also waits until its node has every store
-committed so far, so it does not start from an old copy. This costs an extra consensus step per store and per load.
+after Orleans reported its transaction as committed, or the grain can't load its state anymore. A cluster-wide
+transaction is accepted by the RavenDB cluster's consensus, so only one of the writes succeeds. A grain that loads its
+state also waits until its node has every store committed so far, so it does not start from an old copy. This costs an
+extra consensus step per store and per load.
 
 Both need a majority of the cluster's nodes. If a node loses its connection to the others, the first request sent through
 it can hang until it is back; later requests time out after about 15 seconds and move to another node.
