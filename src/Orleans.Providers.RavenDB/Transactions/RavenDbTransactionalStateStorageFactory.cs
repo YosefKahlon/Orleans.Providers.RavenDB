@@ -15,9 +15,9 @@ namespace Orleans.Providers.RavenDb.Transactions
     /// Creates <see cref="RavenDbTransactionalStateStorage{TState}"/> instances for grains with transactional state.
     /// </summary>
     /// <remarks>
-    /// Each grain's state has a main document, with the ID <c>TransactionalStates/{ServiceId}/{GrainId}/{stateName}</c>, and
-    /// one document per version, with the ID <c>{main document ID}/{SequenceId, 19 digits}${main document ID}</c>. Document IDs are
-    /// case-insensitive, so grain IDs that differ only by case are not supported.
+    /// Each grain's state has a main document, with the ID <c>TransactionalStates/{ServiceId}/{GrainId}/{stateName}${hash}</c>, and
+    /// one document per version, with the ID
+    /// <c>TransactionalStates/{ServiceId}/{GrainId}/{stateName}/{SequenceId, 19 digits}${hash}</c>.
     /// <see cref="ClusterOptions.ServiceId"/> is kept across deployments, so the state is too.
     /// </remarks>
     public sealed class RavenDbTransactionalStateStorageFactory
@@ -97,8 +97,6 @@ namespace Orleans.Providers.RavenDb.Transactions
             return new RavenDbTransactionalStateStorage<TState>(
                 _documentStore,
                 _databaseName,
-                // The state name is last: RavenDB doesn't keep an ID that ends with '/' or '|' as is, and a grain key can end
-                // with either.
                 $"TransactionalStates/{_serviceId}/{grainId}/{stateName}",
                 grainId,
                 _options.UseClusterWideTransactions,

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
@@ -7,10 +8,8 @@ using Orleans.Runtime;
 using Orleans.Storage;
 using Orleans.Transactions.Abstractions;
 using Raven.Client.Documents;
-using Raven.Client.Documents.Commands.Batches;
 using Raven.Client.Documents.Session;
 using Raven.Client.Exceptions;
-using Sparrow.Json.Parsing;
 
 namespace Orleans.Providers.RavenDb.Transactions
 {
@@ -23,12 +22,15 @@ namespace Orleans.Providers.RavenDb.Transactions
         where TState : class, new()
     {
         private const string MissingDocumentId = "TransactionalStates/never-exists";
-        private const int MaxDocumentIdBytes = 512;
+
+        // RavenDB allows 512 bytes for the key of a version's atomic guard: "rvn-atomic/{idPrefix}/{19 digits}${16 hex digits}".
+        private const int MaxIdPrefixBytes = 464;
 
         private readonly IDocumentStore _documentStore;
         private readonly string _databaseName;
+        private readonly string _idPrefix;
+        private readonly string _idHash;
         private readonly string _documentId;
-        private readonly string _etagKey;
         private readonly GrainId _grainId;
         private readonly bool _useClusterWideTransactions;
         private readonly JsonSerializer _orleansJson;
@@ -36,14 +38,14 @@ namespace Orleans.Providers.RavenDb.Transactions
 
         // The main document and the ETag after the last load or store, so a store doesn't have to read them.
         private TransactionalState _document = new();
-        private string? _etag;
+        private string? _changeVector;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="RavenDbTransactionalStateStorage{TState}"/> class.
         /// </summary>
         /// <param name="documentStore">The document store.</param>
         /// <param name="databaseName">The database that holds the documents.</param>
-        /// <param name="documentId">The ID of the main document; the IDs of the version documents are based on it.</param>
+        /// <param name="idPrefix">The start of the IDs of the main document and the version documents, unique for this state.</param>
         /// <param name="grainId">The grain that owns the state.</param>
         /// <param name="useClusterWideTransactions">
         /// Whether stores and loads use cluster-wide transactions; see
@@ -56,34 +58,30 @@ namespace Orleans.Providers.RavenDb.Transactions
         public RavenDbTransactionalStateStorage(
             IDocumentStore documentStore,
             string databaseName,
-            string documentId,
+            string idPrefix,
             GrainId grainId,
             bool useClusterWideTransactions,
             JsonSerializer orleansJson,
             ILogger logger)
         {
-            ArgumentNullException.ThrowIfNull(documentStore);
-            ArgumentNullException.ThrowIfNull(databaseName);
-            ArgumentNullException.ThrowIfNull(documentId);
-            ArgumentNullException.ThrowIfNull(orleansJson);
-            ArgumentNullException.ThrowIfNull(logger);
-
             _documentStore = documentStore;
             _databaseName = databaseName;
-            _documentId = documentId;
-            _etagKey = documentId + "/etag";
+            // RavenDB picks the shard from the part after the last '$', so the same hash keeps all the documents of a state together.
+            _idPrefix = idPrefix;
+            _idHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(idPrefix)), offset: 0, length: 8);
+            _documentId = $"{idPrefix}${_idHash}";
             _grainId = grainId;
             _useClusterWideTransactions = useClusterWideTransactions;
             _orleansJson = orleansJson;
             _logger = logger;
 
-            // A cluster-wide transaction with a longer ID fails only after the cluster accepted it, and then it blocks every
-            // later one in the database. RavenDB measures the lower-case ID.
-            var versionIdBytes = Encoding.UTF8.GetByteCount(GetVersionId(0).ToLowerInvariant());
-            if (versionIdBytes > MaxDocumentIdBytes)
+            // Some letters have more bytes in lower case, and RavenDB measures the lower-case ID only after the cluster accepted the
+            // transaction. An ID that is too long only then would block every later cluster-wide transaction in the database.
+            var idPrefixBytes = Encoding.UTF8.GetByteCount(idPrefix.ToLowerInvariant());
+            if (idPrefixBytes > MaxIdPrefixBytes)
                 throw new ArgumentException(
-                    $"The document ID '{documentId}' is too long: its version documents would have IDs of {versionIdBytes} bytes, and RavenDB allows {MaxDocumentIdBytes}.",
-                    nameof(documentId));
+                    $"The document ID prefix '{idPrefix}' is too long: it has {idPrefixBytes} bytes in lower case, and the limit is {MaxIdPrefixBytes}.",
+                    nameof(idPrefix));
         }
 
         /// <inheritdoc />
@@ -92,18 +90,20 @@ namespace Orleans.Providers.RavenDb.Transactions
             try
             {
                 using var session = OpenSession();
-                var etag = _useClusterWideTransactions ? await ReadIndexAsync(session) : null;
+                if (_useClusterWideTransactions)
+                {
+                    // Changes nothing, but the session's next read then waits until its node has every store committed so far.
+                    session.Delete(MissingDocumentId);
+                    await session.SaveChangesAsync();
+                }
 
                 // One request reads the main document and the versions it lists.
                 var document = await session.LoadAsync<TransactionalState>(
                     _documentId, include => include.IncludeDocuments(x => x.Versions.Values));
-                if (_useClusterWideTransactions == false && document != null)
-                    etag = session.Advanced.GetChangeVectorFor(document);
-
                 _document = document ?? new TransactionalState();
-                _etag = etag;
+                _changeVector = document == null ? null : session.Advanced.GetChangeVectorFor(document);
                 if (document == null)
-                    return new TransactionalStorageLoadResponse<TState>(etag, new TState(), 0, new TransactionalStateMetaData(), []);
+                    return new TransactionalStorageLoadResponse<TState>();
 
                 var documents = await session.LoadAsync<TransactionalStateVersion>(document.Versions.Values);
                 if (documents.Values.Contains(null))
@@ -121,7 +121,7 @@ namespace Orleans.Providers.RavenDb.Transactions
                     : versions.First(version => version.SequenceId == committedId).State;
                 var pendingStates = versions.FindAll(version => version.SequenceId > committedId);
 
-                return new TransactionalStorageLoadResponse<TState>(etag, committedState, committedId, metadata, pendingStates);
+                return new TransactionalStorageLoadResponse<TState>(_changeVector, committedState, committedId, metadata, pendingStates);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -139,17 +139,17 @@ namespace Orleans.Providers.RavenDb.Transactions
         {
             ArgumentNullException.ThrowIfNull(metadata);
 
-            if (expectedETag != _etag)
+            if (expectedETag != _changeVector)
                 throw new InconsistentStateException(
-                    $"The ETag of the transactional state of grain {_grainId} is not the one from its last load or store.", _etag, expectedETag);
+                    $"The ETag of the transactional state of grain {_grainId} is not the one from its last load or store.", _changeVector, expectedETag);
 
             try
             {
                 using var session = OpenSession();
                 var document = await ApplyChangesAsync(session, metadata, statesToPrepare ?? [], commitUpTo, abortAfter);
-                _etag = await SaveAsync(session, document, expectedETag);
+                _changeVector = await SaveAsync(session, document, expectedETag);
                 _document = document;
-                return _etag;
+                return _changeVector;
             }
             catch (ConcurrencyException ex)
             {
@@ -164,55 +164,25 @@ namespace Orleans.Providers.RavenDb.Transactions
             }
         }
 
-        // Cluster-wide: the only concurrency check is our own compare-exchange entry, see SaveAsync.
         private IAsyncDocumentSession OpenSession() =>
-            _documentStore.OpenAsyncSession(_useClusterWideTransactions
-                ? new SessionOptions
-                {
-                    Database = _databaseName,
-                    TransactionMode = TransactionMode.ClusterWide,
-                    DisableAtomicDocumentWritesInClusterWideTransaction = true
-                }
-                : new SessionOptions { Database = _databaseName });
+            _documentStore.OpenAsyncSession(new SessionOptions
+            {
+                Database = _databaseName,
+                TransactionMode = _useClusterWideTransactions ? TransactionMode.ClusterWide : TransactionMode.SingleNode
+            });
 
-        // The ETag is the main document's change vector, or in cluster-wide mode the index of a compare-exchange entry.
+        // The ETag is the main document's change vector; in cluster-wide mode it contains the index of the document's atomic guard.
         private async Task<string> SaveAsync(IAsyncDocumentSession session, TransactionalState document, string? expectedETag)
         {
-            if (_useClusterWideTransactions == false)
-            {
-                await session.StoreAsync(document, changeVector: expectedETag ?? string.Empty, _documentId);
-                await session.SaveChangesAsync();
-                return session.Advanced.GetChangeVectorFor(document);
-            }
+            await session.StoreAsync(document, changeVector: expectedETag ?? string.Empty, _documentId);
 
-            await session.StoreAsync(document, _documentId);
-            var value = session.Advanced.Context.ReadObject(new DynamicJsonValue { ["Object"] = _documentId }, _etagKey);
-            var index = expectedETag == null ? 0 : long.Parse(expectedETag);
-            session.Advanced.Defer(new PutCompareExchangeCommandData(_etagKey, value, index));
+            // A cluster-wide session refuses to check a change vector that we pass. This call keeps it in the session, as if the
+            // document had been loaded, so RavenDB checks the atomic guard with it. The client doesn't document this behavior.
+            if (_useClusterWideTransactions)
+                await session.StoreAsync(document, _documentId);
+
             await session.SaveChangesAsync();
-            return session.Advanced.SessionInfo.LastClusterTransactionIndex!.Value.ToString();
-        }
-
-        // A node applies the entry before the documents saved with it, so the next read must wait for the entry's index.
-        private async Task<string?> ReadIndexAsync(IAsyncDocumentSession session)
-        {
-            await EnsureNextReadIsCurrentAsync(session);
-            var entry = await session.Advanced.ClusterTransaction.GetCompareExchangeValueAsync<string>(_etagKey);
-            if (entry == null)
-                return null;
-
-            var sessionInfo = session.Advanced.SessionInfo;
-            if (entry.Index > sessionInfo.LastClusterTransactionIndex)
-                sessionInfo.LastClusterTransactionIndex = entry.Index;
-
-            return entry.Index.ToString();
-        }
-
-        // A cluster-wide write that changes nothing: the next read waits until its node has applied it and all earlier stores.
-        private static async Task EnsureNextReadIsCurrentAsync(IAsyncDocumentSession session)
-        {
-            session.Delete(MissingDocumentId);
-            await session.SaveChangesAsync();
+            return session.Advanced.GetChangeVectorFor(document);
         }
 
         // Logs a RavenDB failure and returns it as an OrleansException, like the other providers in this package.
@@ -223,8 +193,7 @@ namespace Orleans.Providers.RavenDb.Transactions
                 $"RavenDB transactional state {operation} failed for grain {_grainId}.", PlainException.From(exception));
         }
 
-        // The part after '$' keeps the versions on the main document's shard.
-        private string GetVersionId(long sequenceId) => $"{_documentId}/{sequenceId:D19}${_documentId}";
+        private string GetVersionId(long sequenceId) => $"{_idPrefix}/{sequenceId:D19}${_idHash}";
 
         // Returns a new main document: the remembered one must stay as it is if the save fails.
         private async Task<TransactionalState> ApplyChangesAsync(
@@ -241,10 +210,17 @@ namespace Orleans.Providers.RavenDb.Transactions
                 Metadata = JObject.FromObject(metadata, _orleansJson)
             };
 
+            // A version that is prepared again already has a document, and the session must know its atomic guard to overwrite it.
+            var replacedIds = statesToPrepare
+                .Where(state => _document.Versions.ContainsKey(state.SequenceId))
+                .Select(state => GetVersionId(state.SequenceId));
+            var replaced = await session.LoadAsync<TransactionalStateVersion>(replacedIds);
+
             foreach (var state in statesToPrepare)
             {
                 var id = GetVersionId(state.SequenceId);
-                var version = new TransactionalStateVersion { Value = JObject.FromObject(state, _orleansJson) };
+                var version = replaced.GetValueOrDefault(id) ?? new TransactionalStateVersion();
+                version.Value = JObject.FromObject(state, _orleansJson);
                 await session.StoreAsync(version, id);
                 document.Versions[state.SequenceId] = id;
             }
@@ -255,7 +231,7 @@ namespace Orleans.Providers.RavenDb.Transactions
                     continue; // prepared again: its document is overwritten
 
                 var isOld = sequenceId < committedId;
-                var isAborted = sequenceId > committedId && sequenceId > abortAfter;
+                var isAborted = sequenceId > abortAfter;
                 if (isOld || isAborted)
                     session.Delete(id);
                 else

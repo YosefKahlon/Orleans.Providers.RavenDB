@@ -154,18 +154,20 @@ clientBuilder.UseTransactions();
 `[TransactionalState("state", "name")]`.
 
 Each grain's state has a main document in the `TransactionalStates` collection, with the ID
-`TransactionalStates/{ServiceId}/{grain ID}/{state name}`: which version is committed, the list of saved versions, and
+`TransactionalStates/{ServiceId}/{grain ID}/{state name}${hash}`: which version is committed, the list of saved versions, and
 Orleans' transaction metadata. Each version of the state, committed or prepared, is a document in the
-`TransactionalStateVersions` collection, with the ID `{main document ID}/{sequence ID, 19 digits}${main document ID}`.
-Every store saves all its changes in one RavenDB transaction, and deletes the versions that are no longer needed. With
-cluster-wide transactions, each state also has a compare-exchange entry, `{main document ID}/etag`, whose index is the ETag.
+`TransactionalStateVersions` collection, with the ID
+`TransactionalStates/{ServiceId}/{grain ID}/{state name}/{sequence ID, 19 digits}${hash}`. The hash is computed from the
+part of the main document's ID before the last `$`; it keeps all the documents of a state on one shard of a sharded database.
+Every store saves all its changes in one RavenDB transaction, and deletes the versions that are no longer needed.
 The states are written with Orleans' JSON converters, not the document store's conventions, so grain IDs and grain
 references inside a state are kept, whatever document store is used.
-Document IDs are case-insensitive and limited to 512 bytes: don't use grain keys, state names or service IDs that differ
-only by case (they would share one state), and keep them short: a version's ID contains the main document's ID twice, so
-the main document's ID can have at most 245 bytes.
+Document IDs are limited to 512 bytes, so keep grain keys, state names and service IDs short: the part before the last
+`$` in the main document's ID can have at most 464 bytes. Don't use `/` in state names: two grains could then get the same IDs.
 Don't edit these documents, and don't set an expiration on them: a grain can't load its state if one of its versions is
-missing. To reset a grain, stop the silos, then delete its main document and all its versions.
+missing. To reset a grain, stop the silos, then delete its main document and all its versions. With cluster-wide
+transactions, delete them in a cluster-wide session: a normal delete leaves the documents' atomic guards, and RavenDB then
+rejects the grain's next stores. Deleting the same IDs again in a cluster-wide session removes the guards.
 
 **Cluster-wide transactions are the default** (unlike grain storage, where they are opt-in). On a database with more
 than one node, two nodes can each accept a conflicting write; when they replicate, one of the writes is lost, even
