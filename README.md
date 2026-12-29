@@ -156,15 +156,16 @@ clientBuilder.UseTransactions();
 Each grain's state has a main document in the `TransactionalStates` collection, with the ID
 `TransactionalStates/{ServiceId}/{grain ID}/{state name}`: which version is committed, the list of saved versions, and
 Orleans' transaction metadata. Each version of the state, committed or prepared, is a document in the
-`TransactionalStateVersions` collection, with the ID `{sequence ID}-{revision}${main document ID}`. Every store
-saves all its changes in one RavenDB transaction, and deletes the versions that are no longer needed.
+`TransactionalStateVersions` collection, with the ID `{main document ID}/{sequence ID, 19 digits}${main document ID}`.
+Every store saves all its changes in one RavenDB transaction, and deletes the versions that are no longer needed. With
+cluster-wide transactions, each state also has a compare-exchange entry, `{main document ID}/etag`, whose index is the ETag.
 The states are written with Orleans' JSON converters, not the document store's conventions, so grain IDs and grain
 references inside a state are kept, whatever document store is used.
 Document IDs are case-insensitive and limited to 512 bytes: don't use grain keys, state names or service IDs that differ
-only by case (they would share one state), and keep them short. The limit includes the sequence ID and
-the revision, up to 40 characters.
+only by case (they would share one state), and keep them short: a version's ID contains the main document's ID twice, so
+the main document's ID can have at most 245 bytes.
 Don't edit these documents, and don't set an expiration on them: a grain can't load its state if one of its versions is
-missing. To reset a grain, delete its main document and all its versions together.
+missing. To reset a grain, stop the silos, then delete its main document and all its versions.
 
 **Cluster-wide transactions are the default** (unlike grain storage, where they are opt-in). On a database with more
 than one node, two nodes can each accept a conflicting write; when they replicate, one of the writes is lost, even

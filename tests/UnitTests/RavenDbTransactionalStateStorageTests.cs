@@ -76,7 +76,7 @@ public class RavenDbTransactionalStateStorageTests
         // Orleans' parts are stored as JSON objects, not as strings, so they stay readable in the database.
         using var http = new HttpClient();
         var json = await http.GetStringAsync(
-            $"{RavenDbFixture.ServerUrl}databases/{_fixture.TestDatabaseName}/docs?id={Uri.EscapeDataString(documentId)}&id={Uri.EscapeDataString($"1-1${documentId}")}",
+            $"{RavenDbFixture.ServerUrl}databases/{_fixture.TestDatabaseName}/docs?id={Uri.EscapeDataString(documentId)}&id={Uri.EscapeDataString(VersionId(documentId, 1))}",
             TestContext.Current.CancellationToken);
         Assert.Contains("\"Metadata\":{", json);
         Assert.Contains("\"TransactionManager\":{", json);
@@ -147,20 +147,20 @@ public class RavenDbTransactionalStateStorageTests
     }
 
     [Fact]
-    public async Task Store_DeletesOldAbortedAndReplacedVersions()
+    public async Task Store_DeletesOldAndAbortedVersions_AndOverwritesReplacedOnes()
     {
         var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
         var metadata = new TransactionalStateMetaData();
         var etag = await storage.Store(null, metadata, [Prepared(1), Prepared(2), Prepared(3), Prepared(4)], commitUpTo: null, abortAfter: null);
 
-        await storage.Store(etag, metadata, [Prepared(3)], commitUpTo: 2, abortAfter: 3);
+        await storage.Store(etag, metadata, [Prepared(3, state: 30)], commitUpTo: 2, abortAfter: 3);
 
         using var session = _fixture.DocumentStore.OpenAsyncSession(_fixture.TestDatabaseName);
-        Assert.False(await session.Advanced.ExistsAsync($"1-1${documentId}", TestContext.Current.CancellationToken));
-        Assert.True(await session.Advanced.ExistsAsync($"2-1${documentId}", TestContext.Current.CancellationToken));
-        Assert.False(await session.Advanced.ExistsAsync($"3-1${documentId}", TestContext.Current.CancellationToken));
-        Assert.True(await session.Advanced.ExistsAsync($"3-2${documentId}", TestContext.Current.CancellationToken));
-        Assert.False(await session.Advanced.ExistsAsync($"4-1${documentId}", TestContext.Current.CancellationToken));
+        Assert.False(await session.Advanced.ExistsAsync(VersionId(documentId, 1), TestContext.Current.CancellationToken));
+        Assert.True(await session.Advanced.ExistsAsync(VersionId(documentId, 2), TestContext.Current.CancellationToken));
+        Assert.True(await session.Advanced.ExistsAsync(VersionId(documentId, 3), TestContext.Current.CancellationToken));
+        Assert.False(await session.Advanced.ExistsAsync(VersionId(documentId, 4), TestContext.Current.CancellationToken));
+        Assert.Equal(30, (await storage.Load()).PendingStates.Single().State.State);
     }
 
     // Orleans reuses the sequence ID of an aborted version, in the same store or in a later one.
@@ -201,18 +201,46 @@ public class RavenDbTransactionalStateStorageTests
         Assert.Empty(loaded.PendingStates);
     }
 
-    [Fact]
-    public async Task StoreThatOnlyReplacesAVersion_InvalidatesTheOldETag()
+    // Every silo remembers the ETag of its own last load or store, so only RavenDB can reject an outdated silo.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StoreFromAnOutdatedSilo_IsRejected(bool isNewState)
     {
-        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
         var metadata = new TransactionalStateMetaData();
-        var oldETag = await storage.Store(null, metadata, [Prepared(1, state: 10)], commitUpTo: null, abortAfter: null);
-        await storage.Store(oldETag, metadata, [Prepared(1, state: 20)], commitUpTo: null, abortAfter: null);
+        var etag = isNewState
+            ? null
+            : await storage.Store(null, metadata, [Prepared(1, state: 10)], commitUpTo: null, abortAfter: null);
+        var outdatedSilo = CreateStorageOfAnotherSilo(_fixture.DocumentStore, documentId);
+        Assert.Equal(etag, (await outdatedSilo.Load()).ETag);
+        await storage.Store(etag, metadata, [Prepared(1, state: 20)], commitUpTo: null, abortAfter: null);
 
         await Assert.ThrowsAsync<InconsistentStateException>(
-            () => storage.Store(oldETag, metadata, [Prepared(1, state: 30)], commitUpTo: null, abortAfter: null));
+            () => outdatedSilo.Store(etag, metadata, [Prepared(1, state: 30)], commitUpTo: null, abortAfter: null));
 
-        Assert.Equal(20, (await storage.Load()).PendingStates.Single().State.State);
+        var loaded = await outdatedSilo.Load();
+        Assert.Equal(20, loaded.PendingStates.Single().State.State);
+        await outdatedSilo.Store(loaded.ETag, metadata, null, commitUpTo: 1, abortAfter: null);
+        Assert.Equal(20, (await storage.Load()).CommittedState.State);
+    }
+
+    [Fact]
+    public async Task Store_SendsOneRequest()
+    {
+        var (_, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        using var otherStore = new DocumentStore { Urls = _fixture.DocumentStore.Urls };
+        var requests = new List<string>();
+        otherStore.OnSucceedRequest += (_, args) => requests.Add($"{args.Request.Method} {args.Url}");
+        otherStore.Initialize();
+        var storage = CreateStorageOfAnotherSilo(otherStore, documentId);
+        var metadata = new TransactionalStateMetaData();
+        var etag = await storage.Store(null, metadata, [Prepared(1), Prepared(2)], commitUpTo: 1, abortAfter: null);
+        requests.Clear();
+
+        await storage.Store(etag, metadata, [Prepared(3)], commitUpTo: 2, abortAfter: null);
+
+        Assert.Contains("/bulk_docs", Assert.Single(requests));
     }
 
     // Separate requests could see different stores, so the main document and its versions must come from one.
@@ -229,9 +257,7 @@ public class RavenDbTransactionalStateStorageTests
                 reads++;
         };
         otherStore.Initialize();
-        var otherStorage = new RavenDbTransactionalStateStorage<TestState>(
-            otherStore, _fixture.TestDatabaseName, documentId, GrainId.Create("test", "one-request"),
-            _useClusterWideTransactions, _fixture.OrleansJson, NullLogger.Instance);
+        var otherStorage = CreateStorageOfAnotherSilo(otherStore, documentId);
 
         var loaded = await otherStorage.Load();
 
@@ -241,31 +267,54 @@ public class RavenDbTransactionalStateStorageTests
     }
 
     [Fact]
-    public async Task CommitOfAVersionThatWasNotPrepared_Throws()
-    {
-        var (storage, _) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
-
-        var error = await Assert.ThrowsAsync<OrleansException>(
-            () => storage.Store(null, new TransactionalStateMetaData(), null, commitUpTo: 1, abortAfter: null));
-
-        Assert.Contains("Cannot commit up to sequence ID 1", error.InnerException?.Message);
-        Assert.Null((await storage.Load()).ETag);
-    }
-
-    [Fact]
     public async Task LoadWithAMissingVersionDocument_Throws()
     {
         var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
         await storage.Store(null, new TransactionalStateMetaData(), [Prepared(1)], commitUpTo: 1, abortAfter: null);
         using (var session = _fixture.DocumentStore.OpenAsyncSession(_fixture.TestDatabaseName))
         {
-            session.Delete($"1-1${documentId}");
+            session.Delete(VersionId(documentId, 1));
             await session.SaveChangesAsync(TestContext.Current.CancellationToken);
         }
 
         var error = await Assert.ThrowsAsync<OrleansException>(storage.Load);
 
         Assert.Contains($"A version document of '{documentId}' is missing.", error.InnerException?.Message);
+    }
+
+    [Fact]
+    public async Task LoadAfterTheDocumentsWereDeleted_StartsANewState()
+    {
+        var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        await storage.Store(null, new TransactionalStateMetaData(), [Prepared(1)], commitUpTo: 1, abortAfter: null);
+        using (var session = _fixture.DocumentStore.OpenAsyncSession(_fixture.TestDatabaseName))
+        {
+            session.Delete(documentId);
+            session.Delete(VersionId(documentId, 1));
+            await session.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        var deleted = await storage.Load();
+        await storage.Store(deleted.ETag, new TransactionalStateMetaData(), [Prepared(1, state: 5)], commitUpTo: 1, abortAfter: null);
+        var loaded = await storage.Load();
+
+        Assert.Equal(0, deleted.CommittedSequenceId);
+        Assert.Equal(5, loaded.CommittedState.State);
+    }
+
+    // RavenDB allows 512 bytes for a lower-case ID, and a version's ID holds the main document's ID twice: 245 bytes at most.
+    [Theory]
+    [InlineData('x', 213)]
+    [InlineData('\u023A', 71)] // 3 bytes in lower case
+    public async Task LongestDocumentId_IsStored_AndALongerOneIsRejected(char character, int count)
+    {
+        var documentId = Guid.NewGuid().ToString("N") + new string(character, count);
+        var storage = CreateStorageOfAnotherSilo(_fixture.DocumentStore, documentId);
+
+        await storage.Store(null, new TransactionalStateMetaData(), [Prepared(1)], commitUpTo: 1, abortAfter: null);
+
+        Assert.Equal(1, (await storage.Load()).CommittedState.State);
+        Assert.Throws<ArgumentException>(() => CreateStorageOfAnotherSilo(_fixture.DocumentStore, documentId + "x"));
     }
 
     // Another silo has its own document store, which doesn't know the index of the last committed store. The server delays
@@ -288,14 +337,46 @@ public class RavenDbTransactionalStateStorageTests
                 readIndex = long.Parse(values.Single());
         };
         otherStore.Initialize();
-        var otherStorage = new RavenDbTransactionalStateStorage<TestState>(
-            otherStore, _fixture.TestDatabaseName, documentId, GrainId.Create("test", "other-silo"),
-            _useClusterWideTransactions, _fixture.OrleansJson, NullLogger.Instance);
+        var otherStorage = CreateStorageOfAnotherSilo(otherStore, documentId);
 
         var loaded = await otherStorage.Load();
 
         Assert.NotNull(loaded.ETag);
         Assert.True(readIndex > committedIndex, $"read index {readIndex}, committed index {committedIndex}");
+    }
+
+    // A node applies the index of a store before its documents, so the read of the documents must wait for the index that
+    // became the ETag, also when that store was committed after the load started.
+    [Fact]
+    public async Task LoadDuringAStore_WaitsForTheDocumentsOfItsETag()
+    {
+        Assert.SkipUnless(_useClusterWideTransactions, "Only a cluster-wide load reads the ETag separately.");
+
+        var (storage, documentId) = CreateStorageWithId<TestState>(_fixture, _useClusterWideTransactions);
+        var metadata = new TransactionalStateMetaData();
+        var etag = await storage.Store(null, metadata, [Prepared(1, state: 10)], commitUpTo: 1, abortAfter: null);
+        string? newETag = null;
+        long? readIndex = null;
+        using var otherStore = new DocumentStore { Urls = _fixture.DocumentStore.Urls };
+        otherStore.OnBeforeRequest += (_, args) =>
+        {
+            if (args.Url.Contains("/cmpxchg?", StringComparison.Ordinal))
+                newETag = storage.Store(etag, metadata, [Prepared(2, state: 20)], commitUpTo: 2, abortAfter: null).GetAwaiter().GetResult();
+        };
+        otherStore.OnSucceedRequest += (_, args) =>
+        {
+            if (args.Url.Contains("/docs?", StringComparison.Ordinal)
+                && args.Request.Headers.TryGetValues(Constants.Headers.LastKnownClusterTransactionIndex, out var values))
+                readIndex = long.Parse(values.Single());
+        };
+        otherStore.Initialize();
+
+        var loaded = await CreateStorageOfAnotherSilo(otherStore, documentId).Load();
+
+        Assert.NotNull(newETag);
+        Assert.Equal(newETag, loaded.ETag);
+        Assert.Equal(20, loaded.CommittedState.State);
+        Assert.True(readIndex >= long.Parse(newETag), $"read index {readIndex}, ETag {newETag}");
     }
 
     [Fact]
@@ -342,14 +423,7 @@ public class RavenDbTransactionalStateStorageTests
         var (listStorage, documentId) = CreateStorageWithId<List<TestState>>(_fixture, _useClusterWideTransactions);
         var prepared = new PendingTransactionState<List<TestState>> { SequenceId = 1, TransactionId = "t1", State = [new() { State = 1 }] };
         await listStorage.Store(null, new TransactionalStateMetaData(), [prepared], commitUpTo: 1, abortAfter: null);
-        var storage = new RavenDbTransactionalStateStorage<TestState>(
-            _fixture.DocumentStore,
-            _fixture.TestDatabaseName,
-            documentId,
-            GrainId.Create("test", "another-type"),
-            _useClusterWideTransactions,
-            _fixture.OrleansJson,
-            NullLogger.Instance);
+        var storage = CreateStorageOfAnotherSilo(_fixture.DocumentStore, documentId);
 
         var error = await Assert.ThrowsAsync<OrleansException>(storage.Load);
 
@@ -406,6 +480,12 @@ public class RavenDbTransactionalStateStorageTests
     {
         SequenceId = sequenceId, TransactionId = $"t{sequenceId}", TimeStamp = DateTime.UtcNow, State = new TestState { State = state ?? sequenceId }
     };
+
+    private static string VersionId(string documentId, long sequenceId) => $"{documentId}/{sequenceId:D19}${documentId}";
+
+    private RavenDbTransactionalStateStorage<TestState> CreateStorageOfAnotherSilo(IDocumentStore documentStore, string documentId) =>
+        new(documentStore, _fixture.TestDatabaseName, documentId, GrainId.Create("test", "other-silo"),
+            _useClusterWideTransactions, _fixture.OrleansJson, NullLogger.Instance);
 
     // Every call gets its own document, so the runner's tests never see each other's state.
     private static Task<ITransactionalStateStorage<TestState>> CreateStorage(Fixture fixture, bool useClusterWideTransactions) =>

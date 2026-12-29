@@ -16,7 +16,7 @@ namespace Orleans.Providers.RavenDb.Transactions
     /// </summary>
     /// <remarks>
     /// Each grain's state has a main document, with the ID <c>TransactionalStates/{ServiceId}/{GrainId}/{stateName}</c>, and
-    /// one document per version, with the ID <c>{SequenceId}-{Revision}${main document ID}</c>. Document IDs are
+    /// one document per version, with the ID <c>{main document ID}/{SequenceId, 19 digits}${main document ID}</c>. Document IDs are
     /// case-insensitive, so grain IDs that differ only by case are not supported.
     /// <see cref="ClusterOptions.ServiceId"/> is kept across deployments, so the state is too.
     /// </remarks>

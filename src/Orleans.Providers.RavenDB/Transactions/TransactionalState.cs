@@ -4,7 +4,7 @@ namespace Orleans.Providers.RavenDb.Transactions
 {
     /// <summary>
     /// The main RavenDB document of one grain's transactional state: the commit point and the list of saved versions. Every
-    /// store changes it, so its change vector is the state's ETag.
+    /// store writes it.
     /// </summary>
     /// <remarks>
     /// The metadata here and the states in <see cref="TransactionalStateVersion"/> are kept as JSON written with Orleans' JSON
@@ -23,11 +23,6 @@ namespace Orleans.Providers.RavenDb.Transactions
         /// the prepared versions above it.
         /// </summary>
         public Dictionary<long, string> Versions { get; set; } = [];
-
-        /// <summary>
-        /// Incremented by every store: gives the versions it saves new document IDs, and changes this document's change vector.
-        /// </summary>
-        public long Revision { get; set; }
 
         /// <summary>
         /// Orleans' transaction metadata, as Orleans' JSON.
