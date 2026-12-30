@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+using System.IO.Hashing;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
@@ -68,7 +68,7 @@ namespace Orleans.Providers.RavenDb.Transactions
             _databaseName = databaseName;
             // RavenDB picks the shard from the part after the last '$', so the same hash keeps all the documents of a state together.
             _idPrefix = idPrefix;
-            _idHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(idPrefix)), offset: 0, length: 8);
+            _idHash = XxHash64.HashToUInt64(Encoding.UTF8.GetBytes(idPrefix)).ToString("X16");
             _documentId = $"{idPrefix}${_idHash}";
             _grainId = grainId;
             _useClusterWideTransactions = useClusterWideTransactions;

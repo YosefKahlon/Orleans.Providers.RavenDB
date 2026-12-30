@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+using System.IO.Hashing;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
@@ -507,7 +507,7 @@ public class RavenDbTransactionalStateStorageTests
 
     private static string VersionId(string idPrefix, long sequenceId) => $"{idPrefix}/{sequenceId:D19}${Hash(idPrefix)}";
 
-    private static string Hash(string idPrefix) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(idPrefix)))[..16];
+    private static string Hash(string idPrefix) => XxHash64.HashToUInt64(Encoding.UTF8.GetBytes(idPrefix)).ToString("X16");
 
     private RavenDbTransactionalStateStorage<TestState> CreateStorageOfAnotherSilo(IDocumentStore documentStore, string idPrefix) =>
         new(documentStore, _fixture.TestDatabaseName, idPrefix, GrainId.Create("test", "other-silo"),

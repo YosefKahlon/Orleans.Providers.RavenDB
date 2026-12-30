@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+using System.IO.Hashing;
 using System.Text;
 using Orleans;
 using Orleans.Runtime;
@@ -86,7 +86,7 @@ public class RavenDbTransactionsClusterTests : IClassFixture<RavenDbTransactions
 
         var grainId = Account(account).GetGrainId();
         var idPrefix = $"TransactionalStates/{_fixture.HostedCluster.Options.ServiceId}/{grainId}/{BankAccountGrain.StateName}";
-        var documentId = $"{idPrefix}${Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(idPrefix)))[..16]}";
+        var documentId = $"{idPrefix}${XxHash64.HashToUInt64(Encoding.UTF8.GetBytes(idPrefix)).ToString("X16")}";
 
         // Orleans may confirm the commit in a later store, so wait until the main document has a commit point.
         var deadline = DateTime.UtcNow + CommitTimeout;
