@@ -125,9 +125,11 @@ public class PaymentGrain : Grain, IPaymentGrain
 Grain types without the attribute keep Orleans' default directory, unless one is registered with
 `UseRavenDbGrainDirectoryAsDefault`.
 
-Each active grain is one compare-exchange value, with the key `{ClusterId}/directory/{grain ID}`.
+Each active grain is one compare-exchange value, with the key `{ServiceId}/{ClusterId}/directory/{grain ID}`.
+Both IDs come from `ClusterOptions`. Set the same `ServiceId` on every silo of a cluster: silos with different values don't
+see each other's entries, so a grain could run on two of them.
 Compare-exchange keys are case-insensitive and limited to 512 bytes: don't use grain IDs that differ only by case, and
-keep the cluster ID and grain keys short.
+keep the service ID, cluster ID and grain keys short.
 Compare-exchange writes go through the RavenDB cluster's consensus, so on a multi-node database two silos can't both
 register the same grain. When a silo stops without cleaning up and membership declares it dead, Orleans replaces or
 removes each of its entries the next time that grain is called. Entries have no expiry: the entry of a grain that is
@@ -186,7 +188,7 @@ is not supported.
 ### Notes
 
 - A silo uses Orleans' `ClusterOptions.ClusterId` unless `ClusterId` is set on the provider's options; a client must set it in both `ClusterOptions` and `UseRavenDbClustering`.
-- When several services share one database, set the same `ServiceId` on their silos and clients.
+- When several services share one database, give each service its own `ServiceId`, both in `ClusterOptions` and in the RavenDB membership options of its silos and clients.
 - A grain write or clear with a stale ETag throws `InconsistentStateException`.
 - Membership doesn't support sharded databases.
 - When upgrading from 1.0.x, stop all old silos before starting 10.4.2 silos: the two versions record silo heartbeats differently.

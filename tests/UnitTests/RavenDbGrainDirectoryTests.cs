@@ -23,12 +23,13 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
     : GrainDirectoryTests<RavenDbGrainDirectory>(testOutput), IClassFixture<RavenDbGrainDirectoryFixture>
 {
     private const int ConcurrentCallers = 50;
+    private const string ServiceId = "test-service";
 
     private readonly string _clusterId = Guid.NewGuid().ToString("N");
 
-    protected override RavenDbGrainDirectory CreateGrainDirectory() => CreateGrainDirectory(_clusterId);
+    protected override RavenDbGrainDirectory CreateGrainDirectory() => CreateGrainDirectory(_clusterId, ServiceId);
 
-    private RavenDbGrainDirectory CreateGrainDirectory(string clusterId)
+    private RavenDbGrainDirectory CreateGrainDirectory(string clusterId, string serviceId)
     {
         var directory = new RavenDbGrainDirectory(
             new RavenDbGrainDirectoryOptions
@@ -36,7 +37,7 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
                 DocumentStore = fixture.DocumentStore,
                 DatabaseName = fixture.DocumentStore.Database
             },
-            Options.Create(new ClusterOptions { ClusterId = clusterId, ServiceId = "test-service" }),
+            Options.Create(new ClusterOptions { ClusterId = clusterId, ServiceId = serviceId }),
             loggerFactory.CreateLogger<RavenDbGrainDirectory>());
         directory.Initialize(TestContext.Current.CancellationToken).GetAwaiter().GetResult();
         return directory;
@@ -84,20 +85,22 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
         Assert.All(results, result => Assert.Equal(winner, result));
     }
 
-    [Fact]
-    public async Task SameGrainIdInAnotherCluster_IsSeparateEntry()
+    [Theory]
+    [InlineData(false, ServiceId)]
+    [InlineData(true, "other-service")]
+    public async Task SameGrainIdInAnotherClusterOrService_IsSeparateEntry(bool sameClusterId, string otherServiceId)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        IGrainDirectory otherClusterDirectory = CreateGrainDirectory(Guid.NewGuid().ToString("N"));
-        var grainId = NewGrainId("cluster");
+        IGrainDirectory otherDirectory = CreateGrainDirectory(sameClusterId ? _clusterId : Guid.NewGuid().ToString("N"), otherServiceId);
+        var grainId = NewGrainId("scope");
         var address = NewAddress(grainId);
-        var otherClusterAddress = NewAddress(grainId);
+        var otherAddress = NewAddress(grainId);
 
         Assert.Equal(address, await GrainDirectory.Register(address, null, cancellationToken));
-        Assert.Equal(otherClusterAddress, await otherClusterDirectory.Register(otherClusterAddress, null, cancellationToken));
+        Assert.Equal(otherAddress, await otherDirectory.Register(otherAddress, null, cancellationToken));
 
         Assert.Equal(address, await GrainDirectory.Lookup(grainId, cancellationToken));
-        Assert.Equal(otherClusterAddress, await otherClusterDirectory.Lookup(grainId, cancellationToken));
+        Assert.Equal(otherAddress, await otherDirectory.Lookup(grainId, cancellationToken));
     }
 
     [Fact]
@@ -112,7 +115,7 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
                 DatabaseName = fixture.DocumentStore.Database,
                 EnsureDatabaseExists = false
             },
-            Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = "test-service" }),
+            Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = ServiceId }),
             loggerFactory.CreateLogger<RavenDbGrainDirectory>());
         await storeDirectory.Initialize(cancellationToken);
         var address = NewAddress(NewGrainId("database"));
@@ -179,7 +182,7 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
     {
         var directory = new RavenDbGrainDirectory(
             new RavenDbGrainDirectoryOptions { DocumentStore = store, EnsureDatabaseExists = false },
-            Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = "test-service" }),
+            Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = ServiceId }),
             loggerFactory.CreateLogger<RavenDbGrainDirectory>());
         await directory.Initialize(cancellationToken);
         return directory;
@@ -225,7 +228,7 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
         await GrainDirectory.Register(address, null, cancellationToken);
 
         // The key format is stored data: changing it would orphan the entries of running clusters.
-        var key = $"{_clusterId}/directory/user/pinned";
+        var key = $"{ServiceId}/{_clusterId}/directory/user/pinned";
         var stored = await fixture.DocumentStore.Operations.SendAsync(
             new GetCompareExchangeValueOperation<object>(key),
             token: cancellationToken);
@@ -250,7 +253,7 @@ public class RavenDbGrainDirectoryTests(ITestOutputHelper testOutput, RavenDbGra
                 DocumentStore = failingStore,
                 EnsureDatabaseExists = false
             },
-            Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = "test-service" }),
+            Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = ServiceId }),
             loggerFactory.CreateLogger<RavenDbGrainDirectory>());
         await failingDirectory.Initialize(cancellationToken);
         IGrainDirectory directory = failingDirectory;

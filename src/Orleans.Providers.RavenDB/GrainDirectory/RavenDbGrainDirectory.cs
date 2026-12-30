@@ -16,8 +16,8 @@ namespace Orleans.Providers.RavenDb.GrainDirectory
     /// <remarks>
     /// Compare-exchange values are written through the RavenDB cluster's consensus, so two silos that register the same
     /// grain at the same time get the same winner even when they talk to different nodes of a multi-node database.
-    /// The key is <c>{ClusterId}/directory/{GrainId}</c>. Compare-exchange keys are case-insensitive and limited to 512 bytes,
-    /// so grain IDs must be short and must not differ only by case.
+    /// The key is <c>{ServiceId}/{ClusterId}/directory/{GrainId}</c>. Compare-exchange keys are case-insensitive and limited to
+    /// 512 bytes, so grain IDs must be short and must not differ only by case.
     /// </remarks>
     public class RavenDbGrainDirectory : IGrainDirectory, ILifecycleParticipant<ISiloLifecycle>, IDisposable
     {
@@ -32,7 +32,7 @@ namespace Orleans.Providers.RavenDb.GrainDirectory
         /// Initializes a new instance of the <see cref="RavenDbGrainDirectory"/> class.
         /// </summary>
         /// <param name="options">The RavenDB grain directory options.</param>
-        /// <param name="clusterOptions">The cluster options; entries are scoped by <see cref="ClusterOptions.ClusterId"/>.</param>
+        /// <param name="clusterOptions">The cluster options; entries are scoped by <see cref="ClusterOptions.ServiceId"/> and <see cref="ClusterOptions.ClusterId"/>.</param>
         /// <param name="logger">The logger.</param>
         public RavenDbGrainDirectory(
             RavenDbGrainDirectoryOptions options,
@@ -45,7 +45,7 @@ namespace Orleans.Providers.RavenDb.GrainDirectory
 
             _options = options;
             _logger = logger;
-            _keyPrefix = $"{clusterOptions.Value.ClusterId}/directory/";
+            _keyPrefix = $"{clusterOptions.Value.ServiceId}/{clusterOptions.Value.ClusterId}/directory/";
         }
 
         private OperationExecutor Operations =>

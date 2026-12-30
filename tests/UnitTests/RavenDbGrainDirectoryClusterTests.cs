@@ -29,10 +29,14 @@ public class RavenDbGrainDirectoryClusterTests : IClassFixture<RavenDbGrainDirec
 
     public async ValueTask InitializeAsync()
     {
-        // A second directory instance over the same database and cluster ID reads what the silos wrote.
+        // A second directory instance over the same database, service ID and cluster ID reads what the silos wrote.
         _directory = new RavenDbGrainDirectory(
             new RavenDbGrainDirectoryOptions { DocumentStore = _fixture.DocumentStore },
-            Options.Create(new ClusterOptions { ClusterId = _fixture.HostedCluster.Options.ClusterId }),
+            Options.Create(new ClusterOptions
+            {
+                ClusterId = _fixture.HostedCluster.Options.ClusterId,
+                ServiceId = _fixture.HostedCluster.Options.ServiceId
+            }),
             NullLogger<RavenDbGrainDirectory>.Instance);
         await _directory.Initialize(TestContext.Current.CancellationToken);
     }
